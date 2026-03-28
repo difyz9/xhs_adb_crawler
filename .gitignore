@@ -19,7 +19,7 @@ screenshots/
 *.png
 
 # 配置文件（含数据库密码，不提交）
-config.py
+# config.py
 
 # IDE
 .vscode/

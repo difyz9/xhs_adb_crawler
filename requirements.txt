@@ -2,7 +2,7 @@
 # Python >= 3.8
 #
 # 本项目通过 subprocess 直接调用系统 adb 命令，无需额外第三方包。
-# 所有依赖（json, sqlite3, subprocess, xml.etree.ElementTree）均为 Python 标准库。
+# 所有依赖（csv, json, subprocess, xml.etree.ElementTree）均为 Python 标准库。
 #
 # ── 必须安装 ──────────────────────────────────────────────────────────────
 pymysql>=1.1.0          # MySQL 存储支持

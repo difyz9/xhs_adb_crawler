@@ -188,6 +188,13 @@ class ADBDevice:
         self.shell(f"input tap {x} {y}")
         time.sleep(config.WAIT_SHORT)
 
+    def double_tap(self, x: int, y: int, interval_s: float = 0.12):
+        """双击坐标，适用于视频点赞等依赖双击手势的场景。"""
+        self.shell(f"input tap {x} {y}")
+        time.sleep(interval_s)
+        self.shell(f"input tap {x} {y}")
+        time.sleep(config.WAIT_SHORT)
+
     def long_press(self, x: int, y: int, duration_ms: int = 800):
         """长按坐标。"""
         self.shell(f"input swipe {x} {y} {x} {y} {duration_ms}")
@@ -359,8 +366,31 @@ class ADBDevice:
 
     def is_app_foreground(self, package: str) -> bool:
         """判断指定 App 是否在前台。"""
-        output = self.shell("dumpsys activity activities | grep mResumedActivity")
-        return package in output
+        commands = (
+            "dumpsys activity activities",
+            "dumpsys activity top",
+            "dumpsys window windows",
+        )
+        markers = (
+            "mresumedactivity",
+            "topresumedactivity",
+            "resumedactivity",
+            "mfocusedapp",
+            "mcurrentfocus",
+        )
+
+        for command in commands:
+            try:
+                output = self.shell(command, timeout=15)
+            except ADBError:
+                continue
+
+            for line in output.splitlines():
+                normalized = line.strip().lower()
+                if package.lower() in normalized and any(marker in normalized for marker in markers):
+                    return True
+
+        return False
 
     # ──────────────────────────────────────────────────────────────────────
     # UI 元素查找（基于 dump_ui）

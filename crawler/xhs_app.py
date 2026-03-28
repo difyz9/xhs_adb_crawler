@@ -28,6 +28,19 @@ _RES_NOTE_ITEM    = ("note_item", "feed_item", "card_item", "explore_item",
                      "note_card")
 _RES_COMMENT_AREA = ("comment", "review", "comment_list", "rv_comment")
 
+_NOTE_ACTIONS = {
+    "like": {
+        "keywords": ("点赞", "liked", "like"),
+        "active_keywords": ("已点赞", "取消点赞", "liked"),
+        "res_keywords": ("like", "digg", "praise"),
+    },
+    "collect": {
+        "keywords": ("收藏", "favorite", "bookmark", "collect"),
+        "active_keywords": ("已收藏", "取消收藏", "已收", "bookmarked", "favorited"),
+        "res_keywords": ("collect", "favorite", "bookmark", "fav"),
+    },
+}
+
 
 def _res_contains(node: ET.Element, *keywords) -> bool:
     rid = (node.get("resource-id") or "").lower()
@@ -161,6 +174,44 @@ class XHSApp:
         keywords = ("笔记", "用户", "话题", "全部", "最新", "最热")
         return any(k in texts for k in keywords)
 
+    def switch_search_result_tab(self, tab_name: str) -> bool:
+        """在搜索结果页切换到指定页签，例如“视频”或“图文”。"""
+        root = self.device.dump_ui()
+        candidates = []
+        for node in root.iter("node"):
+            text = _text(node)
+            desc = (node.get("content-desc") or "").strip()
+            if tab_name not in text and tab_name not in desc:
+                continue
+            if node.get("clickable") != "true" and node.get("selected") != "true":
+                continue
+            bounds = self.device.get_node_bounds(node)
+            if not bounds:
+                continue
+            x1, y1, x2, y2 = bounds
+            score = 0
+            if node.get("selected") == "true":
+                score += 3
+            if y2 <= int(self._screen_h * 0.3):
+                score += 2
+            score += max(0, int(self._screen_h * 0.3) - y1)
+            candidates.append((score, node))
+
+        if not candidates:
+            logger.warning("未找到搜索结果页签: %s", tab_name)
+            return False
+
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        node = candidates[0][1]
+        if node.get("selected") == "true":
+            logger.info("搜索结果已在%s页签", tab_name)
+            return True
+
+        self.device.tap_node(node)
+        time.sleep(config.WAIT_MEDIUM)
+        logger.info("已切换到搜索结果%s页签", tab_name)
+        return True
+
     # ──────────────────────────────────────────────────────────────────────
     # 浏览搜索结果 / 首页信息流
     # ──────────────────────────────────────────────────────────────────────
@@ -286,6 +337,181 @@ class XHSApp:
     # ──────────────────────────────────────────────────────────────────────
     # 笔记详情页操作
     # ──────────────────────────────────────────────────────────────────────
+
+    def perform_note_actions(self, like: bool = False, collect: bool = False) -> dict:
+        """
+        在当前笔记详情页执行点赞/收藏。
+
+        返回形如 {"like": bool, "collect": bool} 的结果。
+        """
+        results = {"like": False, "collect": False}
+        if like:
+            results["like"] = self.ensure_note_action("like")
+        if collect:
+            results["collect"] = self.ensure_note_action("collect")
+        return results
+
+    def ensure_note_action(self, action: str) -> bool:
+        """确保当前笔记已执行指定动作；若已是激活状态则不重复点击。"""
+        if action not in _NOTE_ACTIONS:
+            raise ValueError(f"不支持的动作: {action}")
+
+        for attempt in range(3):
+            root = self.device.dump_ui()
+            button = self._find_note_action_button(root, action)
+            if button is None and attempt == 0:
+                # 长文/评论区滚动后，先尝试回到互动按钮更容易出现的位置。
+                self.device.scroll_up(500)
+                time.sleep(config.WAIT_SHORT)
+                continue
+            if button is None:
+                if action == "like" and self._is_video_note_detail(root):
+                    logger.warning("未找到点赞按钮，改用视频双击点赞")
+                    if self._double_tap_video_like(root):
+                        logger.info("已执行视频双击点赞")
+                        return True
+                logger.warning("未找到%s按钮", "点赞" if action == "like" else "收藏")
+                return False
+
+            if self._is_note_action_active(button, action):
+                logger.info("当前笔记已%s，跳过重复点击",
+                            "点赞" if action == "like" else "收藏")
+                return True
+
+            self.device.tap_node(button)
+            time.sleep(config.WAIT_MEDIUM)
+
+            verify_root = self.device.dump_ui()
+            verify_button = self._find_note_action_button(verify_root, action)
+            if verify_button is None or self._is_note_action_active(verify_button, action):
+                logger.info("当前笔记已执行%s",
+                            "点赞" if action == "like" else "收藏")
+                return True
+
+        logger.warning("执行%s后未能确认状态变更",
+                       "点赞" if action == "like" else "收藏")
+        return False
+
+    def _find_note_action_button(self, root: ET.Element, action: str) -> Optional[ET.Element]:
+        """在详情页中查找点赞/收藏按钮，兼容底部工具栏与视频右侧操作栏。"""
+        action_meta = _NOTE_ACTIONS[action]
+        candidates = []
+
+        for node in root.iter("node"):
+            if node.get("clickable") != "true":
+                continue
+
+            desc = (node.get("content-desc") or "").strip().lower()
+            text = _text(node).lower()
+            rid = (node.get("resource-id") or "").lower()
+            haystack = " ".join(part for part in (desc, text, rid) if part)
+            if not haystack:
+                continue
+
+            if not any(keyword in haystack for keyword in action_meta["keywords"]):
+                if not any(keyword in rid for keyword in action_meta["res_keywords"]):
+                    continue
+
+            bounds = self.device.get_node_bounds(node)
+            if not bounds:
+                continue
+
+            score = self._score_note_action_candidate(node, action, haystack, bounds)
+            if score <= 0:
+                continue
+            candidates.append((score, node))
+
+        if not candidates:
+            return None
+
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        return candidates[0][1]
+
+    def _is_video_note_detail(self, root: ET.Element) -> bool:
+        """判断当前详情页是否是视频笔记。"""
+        for node in root.iter("node"):
+            cls = node.get("class", "")
+            rid = (node.get("resource-id") or "").lower()
+            desc = (node.get("content-desc") or "").lower()
+            if any(name in cls for name in ("VideoView", "SurfaceView", "TextureView")):
+                return True
+            if any(key in rid for key in ("matrixnicknameview", "notecontenttext")):
+                return True
+            if "播放" in desc or "video" in desc:
+                return True
+        return False
+
+    def _double_tap_video_like(self, root: ET.Element) -> bool:
+        """在视频区域双击，作为点赞按钮缺失时的回退方案。"""
+        target = self._get_video_like_tap_point(root)
+        if not target:
+            return False
+        self.device.double_tap(*target)
+        time.sleep(config.WAIT_MEDIUM)
+        return True
+
+    def _get_video_like_tap_point(self, root: ET.Element) -> Optional[Tuple[int, int]]:
+        """优先取视频播放器区域中心，否则回退到屏幕上半区域中心。"""
+        candidates = []
+        for node in root.iter("node"):
+            cls = node.get("class", "")
+            if not any(name in cls for name in ("VideoView", "SurfaceView", "TextureView")):
+                continue
+            bounds = self.device.get_node_bounds(node)
+            if not bounds:
+                continue
+            x1, y1, x2, y2 = bounds
+            area = max(0, x2 - x1) * max(0, y2 - y1)
+            if area <= 0:
+                continue
+            candidates.append((area, ((x1 + x2) // 2, (y1 + y2) // 2)))
+
+        if candidates:
+            candidates.sort(key=lambda item: item[0], reverse=True)
+            return candidates[0][1]
+
+        return self._screen_w // 2, int(self._screen_h * 0.4)
+
+    def _score_note_action_candidate(self, node: ET.Element, action: str,
+                                     haystack: str,
+                                     bounds: Tuple[int, int, int, int]) -> int:
+        """根据详情页常见布局为动作按钮打分，降低误点到其他入口的概率。"""
+        action_meta = _NOTE_ACTIONS[action]
+        x1, y1, x2, y2 = bounds
+        cx = (x1 + x2) // 2
+        cy = (y1 + y2) // 2
+        score = 0
+
+        if any(keyword in haystack for keyword in action_meta["keywords"]):
+            score += 4
+        if any(keyword in haystack for keyword in action_meta["active_keywords"]):
+            score += 2
+        if node.get("class", "").endswith("Button"):
+            score += 2
+        if cy >= int(self._screen_h * 0.72):
+            score += 3
+        if cx >= int(self._screen_w * 0.72):
+            score += 2
+
+        # 顶部工具栏或分享面板里的同名入口通常不是真正的详情互动按钮。
+        if cy <= int(self._screen_h * 0.2):
+            score -= 3
+        if x2 - x1 < self._screen_w * 0.08 and cy < int(self._screen_h * 0.55):
+            score -= 2
+
+        return score
+
+    @staticmethod
+    def _is_note_action_active(node: ET.Element, action: str) -> bool:
+        """基于 selected/checked/content-desc 进行最佳努力的激活态判断。"""
+        if node.get("selected") == "true" or node.get("checked") == "true":
+            return True
+
+        action_meta = _NOTE_ACTIONS[action]
+        desc = (node.get("content-desc") or "").strip().lower()
+        text = _text(node).lower()
+        haystack = f"{desc} {text}"
+        return any(keyword in haystack for keyword in action_meta["active_keywords"])
 
     def tap_comment_icon(self) -> bool:
         """
